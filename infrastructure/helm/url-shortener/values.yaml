@@ -1,0 +1,14 @@
+# Local kind defaults. Use a unique image tag for each application update.
+api:
+  replicaCount: 2
+  image: go-url-shortener:k8s-v1
+  imagePullPolicy: Never
+postgres:
+  image: postgres:17-alpine
+  user: app
+  database: urlshortener
+  existingSecret: url-shortener-db
+  storageClass: standard
+  storage: 1Gi
+redis:
+  image: redis:7-alpine

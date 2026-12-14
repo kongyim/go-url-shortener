@@ -116,131 +116,80 @@ and its database files on disk.
 
 ## Quick Start (Local Kubernetes with kind)
 
-This workflow creates an independent learning environment with two API replicas,
-PostgreSQL 17 with a persistent volume, and an ephemeral Redis cache. The existing
-Docker + Terraform workflow remains available; its database is not migrated into
-Kubernetes. All commands below run from the repository root.
+The Helm chart in `infrastructure/helm/url-shortener` deploys two API replicas,
+PostgreSQL 17 with a 1 GiB persistent volume, Redis, and a schema migration Job.
+Edit `values.yaml` instead of copying Kubernetes manifests for each environment.
+Docker + Terraform remains a separate workflow.
 
-### 1. Check prerequisites and create the cluster
+### 1. Prerequisites
 
-Install Docker, kind, kubectl, and OpenSSL, then start Docker.
+Install Docker, kind, kubectl, Helm 3.17+ (or Helm 4), and OpenSSL, then start Docker.
+Run all commands from the repository root:
 
 ```sh
 docker info
 kind version
 kubectl version --client
+helm version
 openssl version
-kind create cluster --name url-shortener --config infrastructure/k8s/kind-config.yaml
-kubectl config use-context kind-url-shortener
-kubectl get nodes
-kubectl get storageclass standard
+make help
 ```
 
-Wait for the node to be Ready. The PostgreSQL manifest requires the `standard`
-StorageClass supplied by the kind environment. Confirm the current context is
-`kind-url-shortener` before running subsequent commands.
+The defaults are cluster `url-shortener`, context `kind-url-shortener`, namespace
+`url-shortener-helm`, and Helm release `shortener`. Every Kubernetes Make target
+explicitly selects that context; it does not change your current context.
+The chart requires kind's `standard` StorageClass.
 
-Do not run `kubectl apply -f infrastructure/k8s/`: `kind-config.yaml` is input to
-kind, not a Kubernetes API resource, and the application has configuration and
-migration prerequisites.
+**Existing raw-YAML deployments:** the new namespace deliberately creates a separate
+database. It does not adopt or delete resources in `url-shortener`, or transfer
+their data. Keep the old deployment until you have backed up and restored any data
+you need. The old numbered manifests have been replaced by the chart;
+`infrastructure/k8s/kind-config.yaml` remains input to kind, not kubectl.
 
-### 2. Build and load the API image
+### 2. Preview and deploy
 
 ```sh
-docker build -t go-url-shortener:k8s-v1 .
-kind load docker-image go-url-shortener:k8s-v1 --name url-shortener
+make helm-lint
+make -s helm-template > /tmp/url-shortener.yaml
+make k8s-up
+make k8s-status
+make k8s-port-forward
 ```
 
-The API manifest uses this exact tag with `imagePullPolicy: Never`, so the image
-must be loaded into kind before starting the API. No container registry is needed.
+`k8s-up` runs these steps in order, and can be run again:
 
-### 3. Create configuration and database credentials
+1. Create the named kind cluster if absent and wait for its node.
+2. Build `go-url-shortener:k8s-v1` and load it into kind.
+3. Create the namespace and a database Secret if absent.
+4. Run `helm upgrade --install --wait --wait-for-jobs`.
 
-```sh
-kubectl apply -f infrastructure/k8s/00-namespace.yaml
-kubectl apply -f infrastructure/k8s/10-configmap.yaml
-```
+Use a **new image tag** after changing application code; rebuilding the same tag
+does not change the Deployment template or restart existing Pods.
 
-On the first setup, generate a local password and create the Secret required by
-both PostgreSQL and the API. Hex characters avoid URL-encoding issues in the
-connection string. Run this block in the same shell, with shell tracing disabled:
+The Secret `url-shortener-db` contains `POSTGRES_PASSWORD` and `DATABASE_URL`.
+The helper generates a random password without storing it in values or Helm release
+history, and reuses existing credentials. Never replace the password for an existing
+PostgreSQL volume without also changing the database user's password.
+Keep the Secret when retaining the PVC. If the Secret is lost, restore the original
+credentials before running setup again.
 
-```sh
-set +x
-K8S_DB_PASSWORD="$(openssl rand -hex 24)"
-printf 'POSTGRES_PASSWORD=%s\nDATABASE_URL=postgres://app:%s@postgres.url-shortener.svc.cluster.local:5432/urlshortener?sslmode=disable\n' \
-  "$K8S_DB_PASSWORD" "$K8S_DB_PASSWORD" \
-  | kubectl -n url-shortener create secret generic url-shortener-db --from-env-file=/dev/stdin
-unset K8S_DB_PASSWORD
-```
+PostgreSQL and Redis start alongside the migration Job. The Job waits for PostgreSQL
+and applies migration 001 with `ON_ERROR_STOP=1`. The API init container waits for
+the `urls` table before starting HTTP. Helm waits up to five minutes for workloads
+and the Job; a failed migration fails deployment. Each upgrade gets a new Job name
+using the release revision, avoiding immutable Job updates. The previous Job is
+removed on upgrade.
 
-Do not commit credentials or exported Secret manifests. Kubernetes Secret base64
-encoding is not encryption. This local example uses a database connection without
-TLS; production needs separate credential and transport-security configuration.
+Migration 001 uses `CREATE TABLE IF NOT EXISTS`; rerunning it is safe, but it is
+not a migration-version tracking system. Future schema changes need versioned
+migrations and an upgrade-order strategy. `make helm-prepare` (also run by lint,
+template, and deploy) copies the canonical SQL from `migrations/` into the chart's
+`files/` directory so packaged charts are self-contained. Run it before packaging
+and commit both files when changing the SQL.
 
-If the Secret already exists, reuse it. Do not generate a replacement password for
-an existing database volume: changing `POSTGRES_PASSWORD` does not change the
-password of an already initialized PostgreSQL user.
+### 3. Verify the API
 
-`DATABASE_URL` uses the PostgreSQL Service DNS name, and `api-config` supplies the
-Redis Service DNS name. `localhost` inside an API Pod would refer to that Pod,
-not to either database service. No `.env` file is needed in the container.
-
-### 4. Start PostgreSQL and Redis
-
-```sh
-kubectl apply -f infrastructure/k8s/20-postgres.yaml
-kubectl apply -f infrastructure/k8s/30-redis.yaml
-kubectl -n url-shortener rollout status statefulset/postgres --timeout=180s
-kubectl -n url-shortener rollout status deployment/redis --timeout=180s
-kubectl -n url-shortener get pods,pvc,services
-```
-
-PostgreSQL uses a single-replica StatefulSet with a 1 GiB PVC named
-`pgdata-postgres-0`. Redis persistence is disabled because cached URLs can be
-rebuilt from PostgreSQL. Both services are cluster-internal.
-
-### 5. Run the schema migration
-
-Create the SQL ConfigMap from the existing migration file, then run the Job:
-
-```sh
-kubectl -n url-shortener create configmap db-migration-sql \
-  --from-file=001_create_urls.up.sql=migrations/001_create_urls.up.sql \
-  --dry-run=client -o yaml | kubectl apply -f -
-kubectl apply -f infrastructure/k8s/40-migration-job.yaml
-kubectl -n url-shortener wait --for=condition=complete job/db-migrate-001 --timeout=120s
-kubectl -n url-shortener logs job/db-migrate-001
-```
-
-Continue only after the Job completes successfully. The Job mounts the SQL file
-and runs `psql` with `ON_ERROR_STOP=1`, so SQL errors fail the migration. Running
-it separately avoids having every API replica execute migrations at startup.
-The existing `make migrate-up` command targets Docker, not Kubernetes.
-
-Reapplying a completed Job does not execute it again. To rerun migration 001 after
-checking its logs and resolving any errors, delete and recreate the Job:
-
-```sh
-kubectl -n url-shortener delete job db-migrate-001
-kubectl apply -f infrastructure/k8s/40-migration-job.yaml
-kubectl -n url-shortener wait --for=condition=complete job/db-migrate-001 --timeout=120s
-```
-
-Migration 001 uses `CREATE TABLE IF NOT EXISTS`; it does not track migration
-versions or reconcile changes to an existing table. Future schema changes need
-new migrations and a migration-history strategy.
-
-### 6. Deploy and verify the API
-
-```sh
-kubectl apply -f infrastructure/k8s/50-api.yaml
-kubectl -n url-shortener rollout status deployment/api --timeout=180s
-kubectl -n url-shortener get pods
-kubectl -n url-shortener port-forward service/api 18080:8080
-```
-
-Keep port-forward running. In another terminal:
+Keep port-forward running, then in another terminal:
 
 ```sh
 curl -i http://127.0.0.1:18080/health
@@ -248,124 +197,126 @@ curl -i http://127.0.0.1:18080/readyz
 curl -i -X POST http://127.0.0.1:18080/shorten \
   -H 'Content-Type: application/json' \
   -d '{"url":"https://example.com"}'
-```
-
-Both health endpoints should return `200 OK`; creation should return
-`201 Created`. Copy `shortCode` from the response into the following request:
-
-```sh
 curl -i http://127.0.0.1:18080/YOUR_SHORT_CODE
 ```
 
-Expect `302 Found` with `Location: https://example.com`. Do not use `curl -L` if
-you want to inspect the redirect itself.
+Expect health responses of 200, creation of 201, and a 302 redirect when replacing
+`YOUR_SHORT_CODE` with the returned code. Startup/liveness use `/health`;
+readiness uses `/readyz` to check PostgreSQL. Redis failures can fall back to
+PostgreSQL. Port-forward connects to one Pod, not a load-balancing demonstration.
+`/metrics` contains per-process JSON counters.
 
-The API Deployment runs two replicas with these health checks:
+### 4. Configure, scale, and update
 
-- Startup and liveness use `/health`, which checks that HTTP is responding.
-- Readiness uses `/readyz`, which pings PostgreSQL with a 250 ms timeout and
-  returns 503 on failure. It does not check the schema or Redis; Redis errors
-  can still fall back to PostgreSQL.
-- The Pod has a 20-second termination grace period, allowing room for the
-  application's 10-second graceful shutdown timeout.
+The chart layout is:
 
-The application also pings PostgreSQL before starting HTTP and exits on failure.
-A startup probe does not prevent this exit; Kubernetes restarts the container.
-Waiting for PostgreSQL and the migration first avoids this initial failure path.
-
-### 7. Scale, update, and inspect
-
-```sh
-kubectl -n url-shortener scale deployment/api --replicas=3
-kubectl -n url-shortener rollout status deployment/api --timeout=180s
-kubectl -n url-shortener get pods -l app=api
-kubectl -n url-shortener scale deployment/api --replicas=2
+```text
+infrastructure/helm/url-shortener/
+├── Chart.yaml
+├── values.yaml           # replicas, images, database settings, storage
+├── files/                # packaged migration SQL
+└── templates/            # Kubernetes resources and shared helpers
 ```
 
-Each API replica can open up to 10 database connections. Scaling the API also
-increases potential database load. Reapplying `50-api.yaml` restores its declared
-two replicas.
+For example, save an override file at `/tmp/shortener-values.yaml`:
 
-For an application update, use a new image tag:
-
-```sh
-docker build -t go-url-shortener:k8s-v2 .
-kind load docker-image go-url-shortener:k8s-v2 --name url-shortener
-kubectl -n url-shortener set image deployment/api api=go-url-shortener:k8s-v2
-kubectl -n url-shortener rollout status deployment/api --timeout=180s
+```yaml
+api:
+  replicaCount: 3
+  image: go-url-shortener:k8s-v2
 ```
 
-After accepting the update, change the image tag in `50-api.yaml` to match;
-otherwise applying that file restores `k8s-v1`. The rolling update allows one
-extra Pod and keeps existing ready replicas available while replacements start.
-To undo a Deployment update:
+Then build/load that image, preview, and deploy:
 
 ```sh
-kubectl -n url-shortener rollout undo deployment/api
-kubectl -n url-shortener rollout status deployment/api --timeout=180s
+make k8s-image IMAGE=go-url-shortener:k8s-v2
+make helm-lint helm-template VALUES=/tmp/shortener-values.yaml
+make helm-deploy VALUES=/tmp/shortener-values.yaml
 ```
 
-Deployment rollback does not roll back database migrations. Keep the prior image
-available in kind and keep the manifest consistent with the intended version.
-
-Useful diagnostic commands:
+For an image-only update:
 
 ```sh
-kubectl -n url-shortener get pods,services,pvc,jobs
-kubectl -n url-shortener describe deployment api
-kubectl -n url-shortener logs -l app=api --tail=100 --prefix=true
-kubectl -n url-shortener logs job/db-migrate-001
-kubectl -n url-shortener get events --sort-by=.metadata.creationTimestamp
+make k8s-image IMAGE=go-url-shortener:k8s-v2
+make helm-deploy IMAGE=go-url-shortener:k8s-v2
 ```
 
-For a failing Pod, use `kubectl -n url-shortener describe pod POD_NAME` and
-`kubectl -n url-shortener logs POD_NAME --previous` to inspect restart failures.
+An explicit `IMAGE` overrides `api.image`. Otherwise the values file controls the
+deployed image. Keep accepted settings in your values file and supply it on subsequent
+deployments; omitted overrides return to chart defaults. Each API replica can open
+up to 10 database connections. Rolling updates allow one extra Pod and zero unavailable
+replicas.
+
+Other Make variables include `KIND_CLUSTER`, `KUBE_CONTEXT`, `NAMESPACE`,
+`RELEASE`, `TIMEOUT`, and `LOCAL_PORT`. Supply the same overrides for subsequent
+commands. When using `k8s-up VALUES=...` with a different API image, also pass
+`IMAGE=...` so the build/load step uses that same image. Use release names of at most 40 characters for the convenience targets.
+Use a separate namespace and Secret for each independent database deployment.
+
+The Secret helper assumes the default database `urlshortener`, user `app`, and
+Secret `url-shortener-db`. If overriding those chart values, create your own Secret
+with both required keys and a `DATABASE_URL` pointing at
+`<release>-postgres:5432` in the target namespace, then use `helm-deploy`.
+Database names/users/storage settings are first-install settings; changing values
+does not migrate existing databases or resize StatefulSet claim templates.
+
+For a registry deployment, publish the image and change `api.imagePullPolicy`
+from `Never` to `IfNotPresent`. This chart is for local learning; production also
+needs backups, TLS, access controls, and database availability planning.
+
+### 5. History, rollback, and troubleshooting
+
+```sh
+make helm-history
+make helm-rollback REVISION=1
+make k8s-status
+kubectl --context kind-url-shortener -n url-shortener-helm logs -l app=shortener-api -c api --tail=100
+kubectl --context kind-url-shortener -n url-shortener-helm logs -l app=shortener-db-migrate --tail=100
+kubectl --context kind-url-shortener -n url-shortener-helm get events --sort-by=.metadata.creationTimestamp
+```
+
+Rollback restores a release's Kubernetes configuration, not its database contents.
+Keep the previous image loaded in kind. Update your values file to match the
+intended rollback version before the next deploy. The current migration is
+idempotent and may run again on rollback.
 
 | Symptom | Check |
 | --- | --- |
-| `ErrImageNeverPull` | Build and load the exact API image tag into the named kind cluster. |
-| `ImagePullBackOff` | Check registry access for PostgreSQL/Redis images and the Pod events. |
-| `CreateContainerConfigError` | Verify the Secret and ConfigMap names and required keys. |
-| `CrashLoopBackOff` | Inspect previous logs; verify PostgreSQL readiness and database credentials. |
-| PVC remains `Pending` | Describe the PVC and check the `standard` StorageClass and provisioner. |
-| Migration Job fails | Inspect Job logs, database credentials, and the `db-migration-sql` ConfigMap. |
-| API is not ready | Inspect `/readyz`, PostgreSQL connectivity, and Service selectors. |
-| Port-forward stops | Restart it after its selected Pod is replaced. |
+| `ErrImageNeverPull` | Build/load the exact image tag into the selected kind cluster. |
+| API stuck in Init | Inspect migration logs, database credentials, and PostgreSQL readiness. |
+| PVC `Pending` | Check the `standard` StorageClass and Pod/PVC events. |
+| Secret errors | Check both required keys and `postgres.existingSecret`. |
+| Helm timeout | Inspect Pods and Job logs; fix the cause and rerun `helm-deploy`. |
+| Port-forward stops | Restart after its selected Pod is replaced. |
 
-Port-forward selects a Pod; it is not a demonstration of load balancing across
-replicas. `/metrics` is JSON with per-process counters that reset on restart,
-not aggregated service metrics or a Prometheus scrape endpoint.
+The migration Job has a four-minute deadline. Increasing Helm's `TIMEOUT` does not
+extend that Job deadline. Failed deployments remain available for diagnosis;
+there is no automatic rollback.
 
-### 8. Clean up and understand persistence
-
-Press Ctrl+C to stop port-forward; this leaves the workloads running. To remove
-only the API while retaining PostgreSQL and Redis:
+### 6. Cleanup and persistence
 
 ```sh
-kubectl -n url-shortener delete -f infrastructure/k8s/50-api.yaml
+make helm-uninstall
 ```
 
-PostgreSQL data survives Pod replacement through its PVC. This local storage is
-not a backup and does not provide database high availability.
+This removes the release's workloads, Services, ConfigMaps, and Job.
+The StatefulSet's PVC `pgdata-shortener-postgres-0` and the separately created
+Secret remain. Reinstall with the same release, namespace, and credentials to
+reuse the database. Redis is an ephemeral cache.
 
-**Destructive:** deleting the namespace deletes its PVCs and can delete their
-backing data. Use this only when you no longer need the Kubernetes database:
+**Destructive:** delete the namespace only when you no longer need its database:
 
 ```sh
-kubectl delete namespace url-shortener
+kubectl --context kind-url-shortener delete namespace url-shortener-helm
 ```
 
-**Destructive:** deleting the kind cluster removes the entire local environment,
-including the database storage inside its node container:
+**Destructive:** `kind delete cluster --name url-shortener` removes the whole cluster,
+including both old and new namespaces and their local database storage.
+Neither command removes the separate Terraform `.local/postgres/` directory.
 
-```sh
-kind delete cluster --name url-shortener
-```
+Helm references: [values files](https://helm.sh/docs/chart_template_guide/values_files/)
+and [upgrade / waiting for Jobs](https://helm.sh/docs/helm/helm_upgrade/).
 
-These commands do not remove the separate Docker/Terraform `.local/postgres/`
-directory. This single-node setup is intended for local learning. Production
-requires additional work on backups and restore, database availability, image
-publishing, TLS, secret management, access controls, and monitoring.
 
 ## Architecture
 
@@ -419,7 +370,7 @@ flowchart TD
 | Concurrency | Atomic metrics and Go race-detector checks in CI |
 | Observability | `GET /metrics` with cache hit rate and average lookup latency |
 | Performance | Reproducible cache-hit/cache-miss benchmarks reporting average, p50 and p95 HTTP latency |
-| Infrastructure | Multi-stage Docker build, Terraform-managed local containers/network, and Kubernetes manifests for kind |
+| Infrastructure | Multi-stage Docker build, Terraform-managed local containers/network, and a Helm chart for kind |
 | CI | GitHub Actions: Go tests, race detector, `go vet`, and Docker image build |
 
 ### Engineering Decisions
@@ -458,6 +409,8 @@ not fail requests. Each cache operation has a 200 ms timeout with retries disabl
 PostgreSQL remains the source of truth. Tests use a mock cache and do not require
 a running Redis server.
 
+- `make help` lists the Docker and Helm workflows.
+- `make k8s-up` builds and deploys the Helm chart to kind (see the Kubernetes quick start).
 - `make run` starts the API.
 - `make test` runs all Go tests.
 - `make terraform-init` initializes Terraform in `infrastructure/local`.

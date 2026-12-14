@@ -1,0 +1,40 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "shortener.name" . }}-migrate-{{ .Release.Revision }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 240
+  template:
+    metadata:
+      labels:
+        app: {{ include "shortener.name" . }}-db-migrate
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: {{ .Values.postgres.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              until pg_isready; do sleep 2; done
+              exec psql -X -v ON_ERROR_STOP=1 -f /sql/001_create_urls.up.sql
+          env:
+            {{- include "shortener.dbEnv" . | nindent 12 }}
+          volumeMounts:
+            - name: migration-sql
+              mountPath: /sql
+              readOnly: true
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+      volumes:
+        - name: migration-sql
+          configMap:
+            name: {{ include "shortener.name" . }}-migration-sql
